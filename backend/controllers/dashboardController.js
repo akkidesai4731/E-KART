@@ -2,19 +2,15 @@ const Product = require("../models/Product");
 
 const getDashboardStats = async (req, res) => {
   try {
-    // Fetch product statistics and inventory calculations together
+    // Fetch product counts
     const [totalProducts, activeProducts, outOfStockProducts, inventory] =
       await Promise.all([
-        // Total products
         Product.countDocuments({}),
 
-        // Active products
         Product.countDocuments({ isActive: true }),
 
-        // Products with zero or negative stock
         Product.countDocuments({ stock: { $lte: 0 } }),
 
-        // Calculate inventory details
         Product.aggregate([
           {
             $group: {
@@ -22,15 +18,34 @@ const getDashboardStats = async (req, res) => {
 
               totalUnits: {
                 $sum: {
-                  $ifNull: ["$stock", 0],
+                  $convert: {
+                    input: "$stock",
+                    to: "double",
+                    onError: 0,
+                    onNull: 0,
+                  },
                 },
               },
 
               totalInventoryValue: {
                 $sum: {
                   $multiply: [
-                    { $ifNull: ["$price", 0] },
-                    { $ifNull: ["$stock", 0] },
+                    {
+                      $convert: {
+                        input: "$price",
+                        to: "double",
+                        onError: 0,
+                        onNull: 0,
+                      },
+                    },
+                    {
+                      $convert: {
+                        input: "$stock",
+                        to: "double",
+                        onError: 0,
+                        onNull: 0,
+                      },
+                    },
                   ],
                 },
               },
@@ -39,13 +54,11 @@ const getDashboardStats = async (req, res) => {
         ]),
       ]);
 
-    // Default values when inventory is empty
     const summary = inventory[0] || {
       totalUnits: 0,
       totalInventoryValue: 0,
     };
 
-    // Send dashboard statistics
     return res.status(200).json({
       success: true,
       message: "Dashboard statistics fetched successfully",
