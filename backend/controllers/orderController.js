@@ -6,14 +6,16 @@ const Product = require("../models/Product.js");
 const getAllOrders = async (req, res) => {
   try {
     const { status, search, page = 1, limit = 20 } = req.query;
+
     const filter = {};
 
     if (status) {
       filter.orderStatus = status;
     }
 
-    if (search) {
-      const term = search.trim();
+    if (search && search.trim()) {
+      const term = search.trim().replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+
       filter.$or = [
         { orderNumber: { $regex: term, $options: "i" } },
         { "customer.name": { $regex: term, $options: "i" } },
@@ -30,6 +32,7 @@ const getAllOrders = async (req, res) => {
         .skip((safePage - 1) * safeLimit)
         .limit(safeLimit)
         .lean(),
+
       Order.countDocuments(filter),
     ]);
 
@@ -45,6 +48,7 @@ const getAllOrders = async (req, res) => {
     });
   } catch (error) {
     console.error("Get orders error:", error);
+
     return res.status(500).json({
       success: false,
       message: "Failed to fetch orders",
@@ -55,7 +59,6 @@ const getAllOrders = async (req, res) => {
 // GET /api/orders/my-orders — Logged-in customer's orders
 const getMyOrders = async (req, res) => {
   try {
-    // Support either req.user.id or req.user._id from auth middleware.
     const userId = req.user?.id || req.user?._id;
 
     if (!userId) {
@@ -65,9 +68,7 @@ const getMyOrders = async (req, res) => {
       });
     }
 
-    // The order schema shown so far stores customer details.
-    // Match the authenticated user's email to the order's customer email.
-    const email = req.user?.email;
+    const email = req.user?.email?.trim().toLowerCase();
 
     if (!email) {
       return res.status(400).json({
@@ -91,6 +92,7 @@ const getMyOrders = async (req, res) => {
     });
   } catch (error) {
     console.error("Get my orders error:", error);
+
     return res.status(500).json({
       success: false,
       message: "Failed to fetch your orders",
@@ -125,6 +127,7 @@ const getOrderById = async (req, res) => {
     });
   } catch (error) {
     console.error("Get order by ID error:", error);
+
     return res.status(500).json({
       success: false,
       message: "Failed to fetch order",
@@ -144,13 +147,14 @@ const createOrder = async (req, res) => {
       notes = "",
     } = req.body;
 
+    // Validate customer, address and items
     if (
-      !customer?.name ||
-      !customer?.email ||
-      !shippingAddress?.address ||
-      !shippingAddress?.city ||
-      !shippingAddress?.state ||
-      !shippingAddress?.postalCode ||
+      !customer?.name?.trim() ||
+      !customer?.email?.trim() ||
+      !shippingAddress?.address?.trim() ||
+      !shippingAddress?.city?.trim() ||
+      !shippingAddress?.state?.trim() ||
+      !shippingAddress?.postalCode?.trim() ||
       !Array.isArray(items) ||
       items.length === 0
     ) {
@@ -160,6 +164,17 @@ const createOrder = async (req, res) => {
       });
     }
 
+    // Validate payment method
+    const selectedPaymentMethod = paymentMethod || "COD";
+
+    if (!["COD", "Razorpay"].includes(selectedPaymentMethod)) {
+      return res.status(400).json({
+        success: false,
+        message: "Invalid payment method",
+      });
+    }
+
+    // Validate product IDs
     const productIds = items.map((item) => item.product);
 
     if (productIds.some((id) => !id || !mongoose.isValidObjectId(id))) {
@@ -169,11 +184,33 @@ const createOrder = async (req, res) => {
       });
     }
 
-    const uniqueIds = [...new Set(productIds.map(String))];
+    // Combine duplicate product entries to validate total quantity.
+    const requestedQuantities = new Map();
 
+    for (const item of items) {
+      const productId = String(item.product);
+      const quantity = Number(item.quantity);
+
+      if (!Number.isInteger(quantity) || quantity < 1) {
+        return res.status(400).json({
+          success: false,
+          message: "Item quantity must be a positive whole number",
+        });
+      }
+
+      requestedQuantities.set(
+        productId,
+        (requestedQuantities.get(productId) || 0) + quantity,
+      );
+    }
+
+    const uniqueIds = [...requestedQuantities.keys()];
+
+    // Products without isActive are allowed.
+    // Products explicitly marked inactive are excluded.
     const products = await Product.find({
       _id: { $in: uniqueIds },
-      isActive: true,
+      isActive: { $ne: false },
     });
 
     if (products.length !== uniqueIds.length) {
@@ -194,17 +231,20 @@ const createOrder = async (req, res) => {
       const product = productMap.get(String(item.product));
       const quantity = Number(item.quantity);
 
-      if (!Number.isInteger(quantity) || quantity < 1) {
+      if (!product) {
         return res.status(400).json({
           success: false,
-          message: "Item quantity must be a positive whole number",
+          message: "Product not found",
         });
       }
 
-      if (Number(product.stock) < quantity) {
+      // Check combined quantity for duplicate product entries.
+      const totalRequested = requestedQuantities.get(product._id.toString());
+
+      if (Number(product.stock) < totalRequested) {
         return res.status(400).json({
           success: false,
-          message: `Insufficient stock for ${product.name}`,
+          message: `Insufficient stock for ${product.name}. Available stock: ${product.stock}`,
         });
       }
 
@@ -219,6 +259,7 @@ const createOrder = async (req, res) => {
       subtotal += Number(product.price) * quantity;
     }
 
+    // Validate shipping fee
     const fee = Number(shippingFee);
 
     if (!Number.isFinite(fee) || fee < 0) {
@@ -228,14 +269,19 @@ const createOrder = async (req, res) => {
       });
     }
 
+    // Create order using prices from the database.
     const order = await Order.create({
-      customer,
+      customer: {
+        name: customer.name.trim(),
+        email: customer.email.trim().toLowerCase(),
+        phone: customer.phone || "",
+      },
       items: orderItems,
       shippingAddress,
       subtotal,
       shippingFee: fee,
       totalAmount: subtotal + fee,
-      paymentMethod: paymentMethod || "COD",
+      paymentMethod: selectedPaymentMethod,
       notes,
     });
 
@@ -246,9 +292,11 @@ const createOrder = async (req, res) => {
     });
   } catch (error) {
     console.error("Create order error:", error);
+
     return res.status(500).json({
       success: false,
       message: "Failed to create order",
+      error: error.message,
     });
   }
 };
@@ -303,6 +351,7 @@ const updateOrderStatus = async (req, res) => {
     }
 
     order.orderStatus = orderStatus;
+
     await order.save();
 
     return res.status(200).json({
@@ -312,6 +361,7 @@ const updateOrderStatus = async (req, res) => {
     });
   } catch (error) {
     console.error("Update order status error:", error);
+
     return res.status(500).json({
       success: false,
       message: "Could not update order status",
@@ -346,6 +396,7 @@ const deleteOrder = async (req, res) => {
     });
   } catch (error) {
     console.error("Delete order error:", error);
+
     return res.status(500).json({
       success: false,
       message: "Could not delete order",
